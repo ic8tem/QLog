@@ -52,7 +52,7 @@ jobs:
         $lib = Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed\x64-windows\lib'
         Get-ChildItem $lib | ForEach-Object { Write-Host "  $($_.Name)" }
         if (-not (Test-Path "$lib\zlib.lib")) {
-          $z = Get-ChildItem $lib -Filter *.lib | Where-Object { $_.Name -match '^(z|zlib1?|zs)\.lib$' } | Select-Object -First 1
+          $z = Get-ChildItem $lib -Filter *.lib | Where-Object { $_.Name -match '^(libz|z|zlib1?|zs)\.lib$' } | Select-Object -First 1
           if (-not $z) { throw 'zlib import library not found' }
           Copy-Item $z.FullName "$lib\zlib.lib"
           Write-Host "Copied $($z.Name) -> zlib.lib"
