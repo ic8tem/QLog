@@ -6,7 +6,7 @@ name: Windows build (IC8TEM)
 on:
   workflow_dispatch:
   push:
-    branches: [ grid-statistics ]
+    branches: [ grid-statistics, multi-udp ]
 
 permissions:
   contents: write
@@ -166,7 +166,7 @@ jobs:
       shell: pwsh
       run: |
         $sha = "${{ github.sha }}".Substring(0,7)
-        $name = "QLog-IC8TEM-grid-stats-win64-$sha.zip"
+        $name = "QLog-IC8TEM-win64-$sha.zip"
         Compress-Archive -Path QLog-win64\* -DestinationPath $name
         "ZIP_NAME=$name" | Out-File -FilePath $env:GITHUB_ENV -Append
 
@@ -179,9 +179,13 @@ jobs:
     - name: Publish release
       uses: softprops/action-gh-release@v2
       with:
-        tag_name: grid-stats-${{ github.run_number }}
-        name: QLog + Grid Statistics (IC8TEM) build ${{ github.run_number }}
+        tag_name: ic8tem-${{ github.run_number }}
+        name: QLog IC8TEM build ${{ github.run_number }}
         body: |
-          Portable Windows x64 build of QLog with the Grid Statistics table (DX Stats tab).
+          Windows x64 build of QLog 0.55.1 with the IC8TEM changes (source: ${{ github.ref_name }}, ${{ github.sha }}):
+          - Grid Statistics table by band and mode (DX Stats tab)
+          - additional UDP ports for WSJT-X and FLDigi (Settings - Network)
+          - portable mode: create an empty portable.ini next to qlog.exe; the first start offers to import the current logbook
+
           Unzip into a new folder and run qlog.exe.
         files: ${{ env.ZIP_NAME }}
