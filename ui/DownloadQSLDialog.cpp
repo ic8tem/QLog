@@ -1,6 +1,7 @@
 #include <QMessageBox>
 #include <QProgressDialog>
 #include <QPointer>
+#include <algorithm>
 #include "DownloadQSLDialog.h"
 #include "qpushbutton.h"
 #include "ui_DownloadQSLDialog.h"
@@ -16,7 +17,8 @@ MODULE_IDENTIFICATION("qlog.ui.downloadqsldialog");
 
 DownloadQSLDialog::DownloadQSLDialog(QWidget *parent)
     : QDialog(parent),
-      ui(new Ui::DownloadQSLDialog)
+      ui(new Ui::DownloadQSLDialog),
+      lotwUsername(LotwBase::getUsername())
 {
     FCT_IDENTIFICATION;
 
@@ -34,8 +36,6 @@ DownloadQSLDialog::DownloadQSLDialog(QWidget *parent)
     while ( callsignModel->canFetchMore(QModelIndex()) )
         callsignModel->fetchMore(QModelIndex());
     ui->lotwMyCallsignCombo->setModel(callsignModel);
-    ui->lotwDateEdit->setDisplayFormat(locale.formatDateShortWithYYYY());
-    ui->eqslDateEdit->setDisplayFormat(locale.formatDateShortWithYYYY());
     ui->buttonBox->button(QDialogButtonBox::Ok)->setText(tr("&Download"));
 
     const StationProfile &profile = StationProfilesManager::instance()->getCurProfile1();
@@ -58,15 +58,11 @@ DownloadQSLDialog::DownloadQSLDialog(QWidget *parent)
 
     connect(ui->lotwMyCallsignCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, [this] { loadLotwDate(); });
-    connect(ui->lotwDateTypeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            this, [this] { loadLotwDate(); });
-    connect(ui->eqslDateTypeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            this, [this] { loadEqslDate(); });
     connect(ui->eqslQTHProfileEdit, &QLineEdit::textEdited,
             this, [this] { loadEqslDate(); });
 
     // Enable options based on the configuration
-    if ( LotwBase::getUsername().isEmpty() )
+    if ( lotwUsername.isEmpty() )
     {
         ui->lotwGroupBox->setChecked(false);
         ui->lotwGroupBox->setEnabled(false);
@@ -79,12 +75,64 @@ DownloadQSLDialog::DownloadQSLDialog(QWidget *parent)
         ui->eqslGroupBox->setEnabled(false);
         ui->eqslGroupBox->setToolTip(tr("eQSL is not configured properly.<p> Please, use <b>Settings</b> dialog to configure it.</p>"));
     }
+
+    setupDateControls(ui->eqslGroupBox, ui->eqslDateRangeRadio, ui->eqslDateEdit, ui->eqslEndDateEdit,
+                      ui->eqslDateToLabel, ui->eqslDateHint, ui->eqslDateError, [this] { loadEqslDate(); });
+    setupDateControls(ui->lotwGroupBox, ui->lotwDateRangeRadio, ui->lotwDateEdit, ui->lotwEndDateEdit,
+                      ui->lotwDateToLabel, ui->lotwDateHint, ui->lotwDateError, [this] { loadLotwDate(); });
 }
 
 DownloadQSLDialog::~DownloadQSLDialog()
 {
     FCT_IDENTIFICATION;
     delete ui;
+}
+
+void DownloadQSLDialog::setupDateControls(QGroupBox *service, QRadioButton *rangeMode,
+                                         QDateEdit *startDate, QDateEdit *endDate,
+                                         QLabel *toLabel, QLabel *hint, QLabel *error,
+                                         const std::function<void()> &loadSinceDate)
+{
+    FCT_IDENTIFICATION;
+
+    const QString dateFormat = locale.formatDateShortWithYYYY();
+    startDate->setDisplayFormat(dateFormat);
+    endDate->setDisplayFormat(dateFormat);
+
+    const auto updateHint = [=]
+    {
+        const bool range = rangeMode->isChecked();
+        const QDate from = startDate->date();
+        const QDate to = range ? endDate->date() : QDateTime::currentDateTimeUtc().date();
+        hint->setVisible(service->isChecked() && from < to.addMonths(-6));
+        error->setVisible(service->isChecked() && range && from > to);
+    };
+
+    const auto updateMode = [=](QAbstractButton *mode, bool checked)
+    {
+        if ( !checked )
+            return;
+
+        const bool range = mode == rangeMode;
+        toLabel->setVisible(range);
+        endDate->setVisible(range);
+        if ( range )
+        {
+            const QDate today = QDateTime::currentDateTimeUtc().date();
+            startDate->setDate(today.addMonths(-6));
+            endDate->setDate(today);
+        }
+        else
+            loadSinceDate();
+        updateHint();
+    };
+
+    QButtonGroup *modeGroup = rangeMode->group();
+    connect(modeGroup, QOverload<QAbstractButton *, bool>::of(&QButtonGroup::buttonToggled), this, updateMode);
+    connect(startDate, &QDateEdit::dateChanged, this, updateHint);
+    connect(endDate, &QDateEdit::dateChanged, this, updateHint);
+    connect(service, &QGroupBox::toggled, this, updateHint);
+    updateMode(modeGroup->checkedButton(), true);
 }
 
 void DownloadQSLDialog::startNextDownload()
@@ -99,9 +147,15 @@ void DownloadQSLDialog::startNextDownload()
     else
     {
         ui->buttonBox->setEnabled(true);
+        const bool range = (ui->eqslGroupBox->isChecked() && ui->eqslDateRangeRadio->isChecked())
+                           || (ui->lotwGroupBox->isChecked() && ui->lotwDateRangeRadio->isChecked());
+        const bool hasErrors = std::any_of(downloadStat.cbegin(), downloadStat.cend(), [](const QSLMergeStat &stats)
+        {
+            return !stats.errorQSLs.isEmpty();
+        });
         QSLImportStatDialog statDialog(downloadStat);
         downloadStat.clear();
-        if ( statDialog.exec() == QDialog::Rejected )
+        if ( statDialog.exec() == QDialog::Rejected && !range && !hasErrors )
             done(QDialog::Accepted);
     }
 }
@@ -114,33 +168,35 @@ void DownloadQSLDialog::loadDialogState()
     /* LoTW */
     /********/
     ui->lotwGroupBox->setChecked(LogParam::getDownloadQSLServiceState("lotw"));
-    ui->lotwDateTypeCombo->setCurrentIndex((LogParam::getDownloadQSLServiceLastQSOQSL("lotw")) ? 0 : 1);
-    loadLotwDate();
+    (LogParam::getDownloadQSLServiceLastQSOQSL("lotw") ? ui->lotwQslsSinceRadio : ui->lotwQsosSinceRadio)->setChecked(true);
 
     /********/
     /* eQSL */
     /********/
     ui->eqslGroupBox->setChecked(LogParam::getDownloadQSLServiceState("eqsl"));
-    ui->eqslDateTypeCombo->setCurrentIndex((LogParam::getDownloadQSLServiceLastQSOQSL("eqsl")) ? 0 : 1);
+    (LogParam::getDownloadQSLServiceLastQSOQSL("eqsl") ? ui->eqslQslsSinceRadio
+                                                       : ui->eqslQsosSinceRadio)->setChecked(true);
     ui->eqslQTHProfileEdit->setText(LogParam::getDownloadQSLeQSLLastProfile());
-    loadEqslDate();
 }
 
 void DownloadQSLDialog::loadLotwDate()
 {
     FCT_IDENTIFICATION;
 
-    const bool qslSince = ui->lotwDateTypeCombo->currentIndex() == 0;
+    if ( ui->lotwDateRangeRadio->isChecked() )
+        return;
+
+    const bool qslSince = ui->lotwQslsSinceRadio->isChecked();
     const QStringList stationCallsigns = selectedLotwCallsigns();
     QDate lastDate(1900, 1, 1);
 
     if ( !stationCallsigns.isEmpty() )
     {
-        lastDate = LogParam::getDownloadQSLLoTWLastDate(stationCallsigns.first(), qslSince);
+        lastDate = LogParam::getDownloadQSLLoTWLastDate(lotwUsername, stationCallsigns.first(), qslSince);
 
         for ( int i = 1; i < stationCallsigns.size(); i++ )
             lastDate = qMin(lastDate,
-                            LogParam::getDownloadQSLLoTWLastDate(stationCallsigns.at(i), qslSince));
+                            LogParam::getDownloadQSLLoTWLastDate(lotwUsername, stationCallsigns.at(i), qslSince));
     }
 
     ui->lotwDateEdit->setDate(lastDate);
@@ -150,11 +206,14 @@ void DownloadQSLDialog::loadEqslDate()
 {
     FCT_IDENTIFICATION;
 
+    if ( ui->eqslDateRangeRadio->isChecked() )
+        return;
+
     ui->eqslDateEdit->setDate(
-                LogParam::getDownloadQSLeQSLLastDate(
+                LogParam::getDownloadQSLeQSLStartDate(
                     EQSLBase::getUsername(),
                     ui->eqslQTHProfileEdit->text(),
-                    ui->eqslDateTypeCombo->currentIndex() == 0));
+                    ui->eqslQslsSinceRadio->isChecked()));
 }
 
 void DownloadQSLDialog::saveDialogState()
@@ -165,7 +224,8 @@ void DownloadQSLDialog::saveDialogState()
     /* LoTW */
     /********/
     LogParam::setDownloadQSLServiceState("lotw", ui->lotwGroupBox->isChecked());
-    LogParam::setDownloadQSLServiceLastQSOQSL("lotw", ui->lotwDateTypeCombo->currentIndex() == 0);
+    if ( !ui->lotwDateRangeRadio->isChecked() )
+        LogParam::setDownloadQSLServiceLastQSOQSL("lotw", ui->lotwQslsSinceRadio->isChecked());
     LogParam::setDownloadQSLLoTWLastCall(
                 ui->lotwMyCallsignCombo->currentIndex() == 0
                 ? QString()
@@ -175,7 +235,8 @@ void DownloadQSLDialog::saveDialogState()
     /* eQSL */
     /********/
     LogParam::setDownloadQSLServiceState("eqsl", ui->eqslGroupBox->isChecked());
-    LogParam::setDownloadQSLServiceLastQSOQSL("eqsl", ui->eqslDateTypeCombo->currentIndex() == 0);
+    if ( !ui->eqslDateRangeRadio->isChecked() )
+        LogParam::setDownloadQSLServiceLastQSOQSL("eqsl", ui->eqslQslsSinceRadio->isChecked());
     LogParam::setDownloadQSLeQSLLastProfile(ui->eqslQTHProfileEdit->text());
 }
 
@@ -194,9 +255,9 @@ QStringList DownloadQSLDialog::selectedLotwCallsigns() const
     return stationCallsigns;
 }
 
-void DownloadQSLDialog::prepareDownload(GenericQSLDownloader *service,
-                                        const QString &serviceName,
-                                        const std::function<void()> &downloadSucceeded)
+QProgressDialog *DownloadQSLDialog::prepareDownload(GenericQSLDownloader *service,
+                                                    const QString &serviceName,
+                                                    const std::function<void()> &downloadSucceeded)
 {
     FCT_IDENTIFICATION;
 
@@ -204,6 +265,8 @@ void DownloadQSLDialog::prepareDownload(GenericQSLDownloader *service,
     progressDialog->setWindowTitle(tr("QSL Download Progress"));
     progressDialog->setWindowModality(Qt::WindowModal);
     progressDialog->setRange(0, 0);
+    // Each LoTW callsign can reach 100% before the download is finished.
+    progressDialog->setAutoReset(false);
     progressDialog->setAttribute(Qt::WA_DeleteOnClose, true);
     progressDialog->show();
     progressDialog->setLabelText(tr("Downloading from %1").arg(serviceName));
@@ -257,58 +320,76 @@ void DownloadQSLDialog::prepareDownload(GenericQSLDownloader *service,
         downloadQueue.clear();
         service->abortDownload();
     });
+
+    return progressDialog.data();
 }
 
 void DownloadQSLDialog::downloadQSLs()
 {
     FCT_IDENTIFICATION;
 
+    const QDate eqslEndDate = ui->eqslDateRangeRadio->isChecked() ? ui->eqslEndDateEdit->date() : QDate();
+    const QDate lotwEndDate = ui->lotwDateRangeRadio->isChecked() ? ui->lotwEndDateEdit->date() : QDate();
+    if ( ui->eqslGroupBox->isChecked() && eqslEndDate.isValid() && ui->eqslDateEdit->date() > eqslEndDate )
+    {
+        ui->eqslEndDateEdit->setFocus();
+        return;
+    }
+    if ( ui->lotwGroupBox->isChecked() && lotwEndDate.isValid() && ui->lotwDateEdit->date() > lotwEndDate )
+    {
+        ui->lotwEndDateEdit->setFocus();
+        return;
+    }
+
     saveDialogState();
 
     downloadQueue.clear();
 
     if ( ui->eqslGroupBox->isChecked() )
-        downloadQueue.enqueue([=]()
+        downloadQueue.enqueue([this, eqslEndDate]()
         {
             EQSLQSLDownloader* eqsl = new EQSLQSLDownloader(this);
-            const bool qslSinceActive = ui->eqslDateTypeCombo->currentIndex() == 0;
+            const bool qslSinceActive = ui->eqslQslsSinceRadio->isChecked();
             const QString username = EQSLBase::getUsername();
             const QString qthProfile = ui->eqslQTHProfileEdit->text();
-            const QDate downloadStartedDate = QDateTime::currentDateTimeUtc().date();
+            const QDate startDate = ui->eqslDateEdit->date();
+            const QDate nextStartDate = QDateTime::currentDateTimeUtc().date();
             prepareDownload(eqsl, "eQSL",
-                            [username, qthProfile, qslSinceActive, downloadStartedDate]
+                            [username, qthProfile, qslSinceActive, nextStartDate, eqslEndDate]
             {
-                LogParam::setDownloadQSLeQSLLastDate(
-                            username,
-                            qthProfile,
-                            qslSinceActive,
-                            downloadStartedDate);
+                if ( !eqslEndDate.isValid() )
+                    LogParam::setDownloadQSLeQSLStartDate(username, qthProfile, qslSinceActive, nextStartDate);
             });
-            LogParam::setDownloadQSLeQSLLastProfile(qthProfile);
-            LogParam::setDownloadQSLServiceLastQSOQSL("eqsl", qslSinceActive);
-            eqsl->receiveQSL(ui->eqslDateEdit->date(), !qslSinceActive, qthProfile);
+            if ( eqslEndDate.isValid() )
+                eqsl->receiveQSL(startDate, eqslEndDate, qthProfile);
+            else
+                eqsl->receiveQSL(startDate, !qslSinceActive, qthProfile);
         });
 
     if ( ui->lotwGroupBox->isChecked() )
-        downloadQueue.enqueue([=]()
+        downloadQueue.enqueue([this, lotwEndDate]()
         {
-            LotwQSLDownloader* lotw = new LotwQSLDownloader(this);
-            const bool qslSinceActive = ui->lotwDateTypeCombo->currentIndex() == 0;
+            LotwQSLDownloader *lotw = new LotwQSLDownloader(lotwUsername, this);
+            const bool qslSinceActive = ui->lotwQslsSinceRadio->isChecked();
             const QStringList stationCallsigns = selectedLotwCallsigns();
             const QDate downloadStartedDate = QDateTime::currentDateTimeUtc().date();
-            prepareDownload(lotw, "LoTW", [] {});
+            const QString serviceName = QStringLiteral("LoTW");
+            const QPointer<QProgressDialog> progressDialog = prepareDownload(lotw, serviceName, [] {});
             connect(lotw, &LotwQSLDownloader::stationCallsignComplete, this,
-                    [qslSinceActive, downloadStartedDate](const QString &stationCallsign)
+                    [this, qslSinceActive, downloadStartedDate, progressDialog, serviceName, lotwEndDate](const QString &stationCallsign)
             {
-                LogParam::setDownloadQSLLoTWLastDate(
-                            stationCallsign,
-                            qslSinceActive,
-                            downloadStartedDate);
+                if ( !lotwEndDate.isValid() )
+                    LogParam::setDownloadQSLLoTWLastDate(lotwUsername, stationCallsign, qslSinceActive, downloadStartedDate);
+
+                if ( !progressDialog )
+                    return;
+                progressDialog->setRange(0, 0);
+                progressDialog->setLabelText(tr("Downloading from %1").arg(serviceName));
             });
-            LogParam::setDownloadQSLServiceLastQSOQSL("lotw", qslSinceActive);
             lotw->receiveQSLs(ui->lotwDateEdit->date(),
                              !qslSinceActive,
-                             stationCallsigns);
+                             stationCallsigns,
+                             lotwEndDate);
         });
 
     if ( downloadQueue.isEmpty() )

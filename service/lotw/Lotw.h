@@ -113,11 +113,12 @@ class LotwQSLDownloader : public GenericQSLDownloader, private LotwBase
     Q_OBJECT
 
 public:
-    explicit LotwQSLDownloader(QObject *parent = nullptr);
+    explicit LotwQSLDownloader(const QString &username, QObject *parent = nullptr);
     virtual ~LotwQSLDownloader();
 
     virtual void receiveQSL(const QDate &, bool, const QString &) override;
-    void receiveQSLs(const QDate &, bool, const QStringList &stationCallsigns);
+    void receiveQSLs(const QDate &startDate, bool qsoSince, const QStringList &stationCallsigns,
+                     const QDate &qsoEndDate = QDate());
 
 signals:
     void stationCallsignComplete(const QString &stationCallsign);
@@ -126,11 +127,13 @@ public slots:
     virtual void abortDownload() override;
 
 private:
+    const QString downloadUsername;
     QNetworkReply *currentReply;
     QList<QPair<QString, QString>> requestParams;
     QStringList stationCallsignQueue;
     QString currentStationCallsign;
     QDate startDate;
+    QDate qsoEndDate;
     bool qsoSince;
     bool continueOnCallsignError;
     QSLMergeStat downloadStat;

@@ -14,12 +14,15 @@
 #include <QDir>
 #include <QXmlStreamReader>
 #include <QTimer>
+#include <QDateTime>
 #include "Lotw.h"
 #include "logformat/AdiFormat.h"
 #include "core/debug.h"
 #include "core/CredentialStore.h"
+#include "core/LogLocale.h"
 #include "core/LogParam.h"
 #include "data/Data.h"
+#include "service/NetworkReplyError.h"
 
 MODULE_IDENTIFICATION("qlog.service.lotw.lotw");
 
@@ -442,9 +445,10 @@ void LotwUploader::abortRequest()
     process->deleteLater();
 }
 
-LotwQSLDownloader::LotwQSLDownloader(QObject *parent) :
+LotwQSLDownloader::LotwQSLDownloader(const QString &username, QObject *parent) :
     GenericQSLDownloader(parent),
     LotwBase(),
+    downloadUsername(username),
     currentReply(nullptr),
     qsoSince(false),
     continueOnCallsignError(false),
@@ -462,10 +466,11 @@ void LotwQSLDownloader::receiveQSL(const QDate &start_date, bool qso_since, cons
 
 void LotwQSLDownloader::receiveQSLs(const QDate &start_date,
                                     bool qso_since,
-                                    const QStringList &stationCallsigns)
+                                    const QStringList &stationCallsigns,
+                                    const QDate &endDate)
 {
     FCT_IDENTIFICATION;
-    qCDebug(function_parameters) << start_date << " " << qso_since << stationCallsigns;
+    qCDebug(function_parameters) << start_date << qso_since << stationCallsigns << endDate;
 
     stationCallsignQueue.clear();
     for ( const QString &stationCallsign : stationCallsigns )
@@ -483,6 +488,7 @@ void LotwQSLDownloader::receiveQSLs(const QDate &start_date,
 
     continueOnCallsignError = stationCallsignQueue.size() > 1;
     startDate = start_date;
+    qsoEndDate = endDate;
     qsoSince = qso_since;
     downloadStat = {QStringList(), QStringList(), QStringList(), QStringList(), 0};
     aborted = false;
@@ -514,7 +520,15 @@ void LotwQSLDownloader::requestNextCallsign()
 
     const QString &start = startDate.toString("yyyy-MM-dd");
 
-    if ( qsoSince )
+    if ( qsoEndDate.isValid() )
+    {
+        params.append(qMakePair(QString("qso_qsl"), QString("yes")));
+        // Override LoTW's implicit cutoff from the last confirmation download.
+        params.append(qMakePair(QString("qso_qslsince"), QString("1900-01-01")));
+        params.append(qMakePair(QString("qso_startdate"), start));
+        params.append(qMakePair(QString("qso_enddate"), qsoEndDate.toString("yyyy-MM-dd")));
+    }
+    else if ( qsoSince )
     {
         params.append(qMakePair(QString("qso_qsl"), QString("no")));
         params.append(qMakePair(QString("qso_qsorxsince"), start));
@@ -570,25 +584,60 @@ void LotwQSLDownloader::processReply(QNetworkReply *reply)
          || replyStatusCode < 200
          || replyStatusCode >= 300 )
     {
-        qCInfo(runtime) << "LotW error" << reply->errorString();
-        qCDebug(runtime) << "HTTP Status Code" << replyStatusCode;
+        const QString error = formatNetworkReplyError(reply, replyStatusCode);
+        qCInfo(runtime) << "LoTW QSL download error" << error;
 
         if ( reply->error() == QNetworkReply::OperationCanceledError )
         {
             reply->deleteLater();
             emit receiveQSLFailed(tr("QSL download canceled"), downloadStat);
         }
+        else if ( replyStatusCode == 503 )
+        {
+            const QByteArray data = reply->readAll();
+            qCDebug(runtime) << "HTTP Response 503" << data;
+            QString details;
+            if ( continueOnCallsignError )
+            {
+                details = "\n\n" + tr("Download failed for %1.").arg(currentStationCallsign);
+                if ( !stationCallsignQueue.isEmpty() )
+                    details += "\n" + tr("No request was sent for %1.").arg(stationCallsignQueue.join(", "));
+            }
+            details += "\n\n" + tr("If a large download keeps failing, try a shorter QSO Date Range.");
+
+            if ( data.contains("Page Request Limit") )
+            {
+                fail(tr("LoTW is still preparing a previous report. Please wait before trying again.") + details);
+                return;
+            }
+
+            QByteArray retryAfter = reply->rawHeader("Retry-After").trimmed();
+            const QDateTime now = QDateTime::currentDateTimeUtc();
+            // Some Qt versions require a numeric UTC offset in RFC 2822 dates.
+            const QDateTime retryAt = retryAfter.endsWith(" GMT") ? QDateTime::fromString(QString::fromLatin1(retryAfter.replace(" GMT", " +0000")), Qt::RFC2822Date)
+                                                                  : now.addSecs(retryAfter.toInt());
+
+            if ( retryAt.isValid() && retryAt > now )
+            {
+                const LogLocale locale;
+                const QString format = locale.formatDateShortWithYYYY() + " " + locale.formatTimeLongWithoutTZ();
+                fail(tr("LoTW is temporarily unavailable. Please try again after %1.")
+                     .arg(locale.toString(retryAt.toLocalTime(), format)) + details);
+            }
+            else
+                fail(tr("LoTW is temporarily unavailable. Please try again later.") + details);
+        }
         else if ( replyStatusCode == 0
                   || replyStatusCode >= 500
                   || (replyStatusCode >= 200 && replyStatusCode < 300) )
         {
-            if ( scheduleRetry(reply, reply->errorString()) )
+            if ( scheduleRetry(reply, error) )
                 return;
 
-            skip(reply->errorString());
+            skip(error);
         }
         else
-            fail(reply->errorString());
+            fail(error);
         return;
     }
 
@@ -740,12 +789,18 @@ void LotwQSLDownloader::get(const QList<QPair<QString, QString>> &params)
 {
     FCT_IDENTIFICATION;
 
-    const QString &username = getUsername();
-    const QString &password = getPasswd();
+    const QString password = getPassword(SECURE_STORAGE_KEY, downloadUsername);
+
+    // The credential store can deliver a pending cancellation while reading the password.
+    if ( aborted )
+    {
+        emit receiveQSLFailed(tr("QSL download canceled"), downloadStat);
+        return;
+    }
 
     QUrlQuery query;
     query.setQueryItems(params);
-    query.addQueryItem("login", username.toUtf8().toPercentEncoding());
+    query.addQueryItem("login", downloadUsername.toUtf8().toPercentEncoding());
     query.addQueryItem("password", password.toUtf8().toPercentEncoding());
 
     QUrl url(ADIF_API);
@@ -935,10 +990,10 @@ void LotwDXCCCreditDownloader::processReply(QNetworkReply *reply)
          || replyStatusCode < 200
          || replyStatusCode >= 300 )
     {
-        qCInfo(runtime) << "LoTW DXCC credit download error" << reply->errorString();
-        qCDebug(runtime) << "HTTP Status Code" << replyStatusCode;
+        const QString error = formatNetworkReplyError(reply, replyStatusCode);
+        qCInfo(runtime) << "LoTW DXCC credit download error" << error;
         if ( reply->error() != QNetworkReply::OperationCanceledError )
-            fail(reply->errorString());
+            fail(error);
         else
             reply->deleteLater();
         return;

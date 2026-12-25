@@ -115,7 +115,7 @@ WsjtxWidget::WsjtxWidget(QWidget *parent) :
     ui->tableView->setItemDelegateForColumn(WsjtxTableModel::COLUMN_DISTANCE,
                                             new DistanceFormatDelegate(1, 0.1, ui->tableView));
     ui->tableView->setItemDelegateForColumn(WsjtxTableModel::COLUMN_FREQUENCY,
-                                            new UnitFormatDelegate("", 6, 0.001, ui->tableView));
+                                            new UnitFormatDelegate(QString(), 6, 0.001, ui->tableView));
     ui->tableView->horizontalHeader()->setSectionsMovable(true);
     ui->tableView->addAction(ui->actionFilter);
     ui->tableView->addAction(ui->actionDisplayedColumns);
